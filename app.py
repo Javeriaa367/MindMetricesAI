@@ -1,3 +1,4 @@
+import logging
 import os
 from flask import Flask, render_template, request
 import pandas as pd
@@ -7,29 +8,98 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 
+logging.basicConfig(
+    level=os.environ.get('LOG_LEVEL', 'INFO'),
+    format='%(asctime)s %(levelname)s [%(name)s] %(message)s',
+)
+logger = logging.getLogger(__name__)
+
 app = Flask(__name__)
+
+DATA_FILE = os.environ.get(
+    'DATA_FILE',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                 'social_media_addiction_mental_wellbeing.csv'),
+)
+
+
+class DataPipelineError(RuntimeError):
+    """Raised when the training data is missing or unusable.
+
+    Failing loudly at import time is deliberate: serving requests against a
+    half-trained pipeline would return plausible-looking but meaningless
+    predictions.
+    """
+
+
+class InvalidInputError(ValueError):
+    """Raised when a submitted form field is missing or not usable.
+
+    The message is safe to show to the user; it never contains internals.
+    """
+
 
 # ==========================================
 # DATA LOADING & MODEL TRAINING PIPELINE
 # ==========================================
-df = pd.read_csv('social_media_addiction_mental_wellbeing.csv')
+try:
+    df = pd.read_csv(DATA_FILE)
+except FileNotFoundError as exc:
+    raise DataPipelineError(
+        f'Training data not found at {DATA_FILE!r}. Set DATA_FILE to its location.'
+    ) from exc
+except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+    raise DataPipelineError(f'Training data at {DATA_FILE!r} could not be parsed: {exc}') from exc
+
+if df.empty:
+    raise DataPipelineError(f'Training data at {DATA_FILE!r} contains no rows.')
 
 # Handle missing values
 for col in df.select_dtypes(include=['float64', 'int64']).columns:
     df[col] = df[col].fillna(df[col].median())
 for col in df.select_dtypes(include=['object']).columns:
-    df[col] = df[col].fillna(df[col].mode()[0])
+    modes = df[col].mode()
+    if modes.empty:
+        # Every value in the column is missing; there is nothing to impute
+        # from, so flag it instead of leaving NaNs to surface later as an
+        # opaque sklearn error.
+        logger.warning('Column %r is entirely empty; leaving values as NaN.', col)
+        continue
+    df[col] = df[col].fillna(modes[0])
 
 # Mapping categorical features
 binary_cols = ['Late_Night_Usage', 'Tried_To_Cut_Back', 'Failed_To_Cut_Back']
 for col in binary_cols:
-    if col in df.columns:
-        df[col] = df[col].map({'Yes': 1, 'No': 0})
+    if col not in df.columns:
+        logger.warning('Expected binary column %r is absent from the training data.', col)
+        continue
+    mapped = df[col].map({'Yes': 1, 'No': 0})
+    unmapped = mapped.isna() & df[col].notna()
+    if unmapped.any():
+        # Values outside Yes/No would become NaN and quietly poison training.
+        logger.warning(
+            'Column %r has %d value(s) outside {Yes, No} (e.g. %r); treating them as "No".',
+            col, int(unmapped.sum()), df.loc[unmapped, col].iloc[0],
+        )
+    df[col] = mapped.fillna(0).astype(int)
 
 if 'First_Check_Morning' in df.columns:
     df['First_Check_Morning'] = df['First_Check_Morning'].astype(str).str.strip()
     check_morning_mapping = {'Within 5 min': 0, '5-30 min': 1, 'After 30 min': 2}
-    df['First_Check_Morning'] = df['First_Check_Morning'].map(check_morning_mapping).fillna(0)
+    mapped_check = df['First_Check_Morning'].map(check_morning_mapping)
+    if mapped_check.isna().any():
+        logger.warning(
+            'Column %r has %d unrecognised label(s); defaulting them to "Within 5 min".',
+            'First_Check_Morning', int(mapped_check.isna().sum()),
+        )
+    df['First_Check_Morning'] = mapped_check.fillna(0)
+else:
+    logger.warning('Expected column %r is absent from the training data.', 'First_Check_Morning')
+
+if 'Primary_Platform' not in df.columns:
+    raise DataPipelineError(
+        f'Training data at {DATA_FILE!r} is missing the required column \'Primary_Platform\'.'
+    )
 
 df = pd.get_dummies(df, columns=['Primary_Platform'], drop_first=True)
 encoded_platform_cols = [col for col in df.columns if col.startswith('Primary_Platform_')]
@@ -47,13 +117,6 @@ reduced_features_col = [
     'FOMO_Score', 'Sleep_Quality_Score', 'Scroll_Without_Purpose'
 ]
 
-# Scalers for All Features vs Reduced Features
-scaler_all = StandardScaler()
-X_all_scaled = scaler_all.fit_transform(df[all_features_col])
-
-scaler_red = StandardScaler()
-X_red_scaled = scaler_red.fit_transform(df[reduced_features_col])
-
 linear_targets = [
     'Productivity_Loss_Score',
     'Mental_Wellbeing_Score',
@@ -61,6 +124,32 @@ linear_targets = [
     'Loneliness_Score',
     'Self_Esteem_Score'
 ]
+
+Logistic_target = "Addiction_Level"
+
+# Validate up front so a schema change surfaces as one actionable message
+# instead of a KeyError from whichever step happens to touch the column first.
+required_columns = set(all_features_col) | set(reduced_features_col) | set(linear_targets) | {Logistic_target}
+missing_columns = sorted(required_columns - set(df.columns))
+if missing_columns:
+    raise DataPipelineError(
+        f'Training data at {DATA_FILE!r} is missing required column(s): '
+        f"{', '.join(missing_columns)}."
+    )
+
+nan_columns = sorted(col for col in required_columns if df[col].isna().any())
+if nan_columns:
+    raise DataPipelineError(
+        'Training data still contains missing values after imputation in column(s): '
+        f"{', '.join(nan_columns)}."
+    )
+
+# Scalers for All Features vs Reduced Features
+scaler_all = StandardScaler()
+X_all_scaled = scaler_all.fit_transform(df[all_features_col])
+
+scaler_red = StandardScaler()
+X_red_scaled = scaler_red.fit_transform(df[reduced_features_col])
 
 # ==========================================
 # MODEL TRAINING ACCORDING TO YOUR RULES
@@ -75,7 +164,6 @@ for target in linear_targets:
     linear_models[target] = lin_reg
 
 # B. Standard Logistic Regression for Addiction Level (Using ALL Features)
-Logistic_target = "Addiction_Level"
 y_log = df[Logistic_target]
 log_model = LogisticRegression(max_iter=1000)
 log_model.fit(X_all_scaled, y_log)
@@ -125,11 +213,29 @@ VALID_CHOICES = {
 KNOWN_PLATFORMS = {'Facebook', 'Instagram', 'Snapchat', 'TikTok', 'Twitter/X', 'YouTube'}
 
 
+def get_required_float(form, field_name):
+    """Parse a form field as float, raising InvalidInputError if unusable."""
+    if field_name not in form:
+        raise InvalidInputError(f'Missing required field: {field_name}.')
+    raw = form[field_name].strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise InvalidInputError(f'{field_name} must be a number (got {raw!r}).') from exc
+    if not np.isfinite(value):
+        raise InvalidInputError(f'{field_name} must be a finite number (got {raw!r}).')
+    return value
+
+
 def get_clamped_float(form, field_name):
     """Parse a form field as float and clamp it to FIELD_BOUNDS[field_name]."""
-    value = float(form[field_name])
+    value = get_required_float(form, field_name)
     lo, hi = FIELD_BOUNDS[field_name]
-    return max(lo, min(hi, value))
+    clamped = max(lo, min(hi, value))
+    if clamped != value:
+        logger.info('Clamped %s from %s to %s (allowed range %s-%s).',
+                    field_name, value, clamped, lo, hi)
+    return clamped
 
 
 def get_valid_choice(form, field_name):
@@ -138,10 +244,13 @@ def get_valid_choice(form, field_name):
     Falls back to the smallest valid option if an unexpected value is sent
     (e.g. a hand-crafted POST request outside the UI's fixed option set).
     """
-    value = int(float(form[field_name]))
+    value = int(get_required_float(form, field_name))
     allowed = VALID_CHOICES[field_name]
     if value not in allowed:
-        return min(allowed)
+        fallback = min(allowed)
+        logger.info('Unexpected value %s for %s; falling back to %s (allowed: %s).',
+                    value, field_name, fallback, sorted(allowed))
+        return fallback
     return value
 
 
@@ -174,6 +283,9 @@ def predict():
         # the reference category dropped by drop_first=True, this correctly
         # leaves the whole dummy vector at zero.
         selected_platform = request.form.get('Primary_Platform', '').strip()
+        if selected_platform not in KNOWN_PLATFORMS:
+            logger.info('Unknown Primary_Platform %r; using the reference category.',
+                        selected_platform)
         platform_col_name = f'Primary_Platform_{selected_platform}'
         platform_dummies = [
             1 if col == platform_col_name else 0
@@ -217,8 +329,19 @@ def predict():
 
         return render_template('index.html', prediction_text=results)
 
-    except Exception as e:
-        return render_template('index.html', error_text=f"Error occurred: {str(e)}")
+    except InvalidInputError as exc:
+        logger.warning('Rejected prediction request: %s', exc)
+        return render_template('index.html', error_text=str(exc)), 400
+
+    except Exception:
+        # Unexpected failures must reach the logs with a full traceback; the
+        # response stays generic so internals aren't leaked to the client.
+        logger.exception('Prediction failed unexpectedly.')
+        return render_template(
+            'index.html',
+            error_text='Something went wrong while generating your prediction. '
+                       'Please try again.',
+        ), 500
 
 
 if __name__ == '__main__':
