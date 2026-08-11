@@ -1,0 +1,105 @@
+{# Shared render helpers for index.html. Field/row definitions live in fields.py. #}
+
+{% macro number_field(field) %}
+<div>
+  <label class="block text-sm font-semibold text-slate-600 mb-1.5">
+    <i class="{{ field.icon }} text-teal-500 mr-1"></i> {{ field.label }}
+  </label>
+  {% if field.suffix %}
+  <div class="relative">
+    <input type="number" name="{{ field.name }}" required value="{{ field.value }}"
+      {% if field.step %}step="{{ field.step }}"{% endif %}
+      class="w-full rounded-xl border border-slate-300 pl-3 pr-14 py-2.5 text-sm focus:border-teal-500 focus:ring-4 focus:ring-teal-100 transition">
+    <span class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">{{ field.suffix }}</span>
+  </div>
+  {% else %}
+  <input type="number" name="{{ field.name }}" required value="{{ field.value }}"
+    {% if field.step %}step="{{ field.step }}"{% endif %}
+    class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-teal-500 focus:ring-4 focus:ring-teal-100 transition">
+  {% endif %}
+</div>
+{% endmacro %}
+
+{% macro select_field(name, label, icon, options) %}
+<div>
+  <label class="block text-sm font-semibold text-slate-600 mb-1.5">
+    <i class="{{ icon }} text-teal-500 mr-1"></i> {{ label }}
+  </label>
+  <select name="{{ name }}"
+    class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white focus:border-teal-500 focus:ring-4 focus:ring-teal-100 transition">
+    {% for option in options %}
+    <option value="{{ option }}">{{ option }}</option>
+    {% endfor %}
+  </select>
+</div>
+{% endmacro %}
+
+{% macro slider_field(field, bounds) %}
+<div>
+  <div class="flex items-center justify-between mb-1.5">
+    <span class="text-sm font-semibold text-slate-600 field-tooltip-wrap relative inline-flex items-center gap-1.5">
+      <i class="{{ field.icon }} text-teal-500"></i> {{ field.label }}
+      <i class="fa-regular fa-circle-question text-slate-300 text-xs cursor-help"></i>
+      <span class="field-tooltip absolute bottom-full left-0 mb-2 w-48 bg-ink text-white text-xs rounded-lg px-3 py-2 shadow-lg">{{ field.hint }}</span>
+    </span>
+    <span id="{{ field.name }}-value" class="font-mono-data text-sm font-semibold text-teal-600 bg-teal-50 rounded-md px-2 py-0.5">{{ field.value }}</span>
+  </div>
+  <input type="range" min="{{ bounds[0] | int }}" max="{{ bounds[1] | int }}" step="1"
+    name="{{ field.name }}" value="{{ field.value }}" id="{{ field.name }}" class="w-full">
+  <div class="flex justify-between text-[11px] text-slate-400 mt-1"><span>Low</span><span>High</span></div>
+</div>
+{% endmacro %}
+
+{% macro choice_field(field) %}
+<div>
+  <label class="block text-sm font-semibold text-slate-600 mb-2">
+    <i class="{{ field.icon }} text-teal-500 mr-1"></i> {{ field.label }}
+  </label>
+  <div class="grid grid-cols-{{ field.columns }} gap-2">
+    {% for value, option_label in field.options %}
+    <label class="cursor-pointer">
+      <input type="radio" name="{{ field.name }}" value="{{ value }}" class="peer sr-only"{% if loop.first %} checked{% endif %}>
+      <span class="block text-center {% if field.compact %}text-xs{% else %}text-sm{% endif %} font-medium rounded-lg border border-slate-300 py-2 {% if field.compact %}px-1 {% endif %}text-slate-500 peer-checked:bg-teal-500 peer-checked:text-white peer-checked:border-teal-500 transition-colors">{{ option_label }}</span>
+    </label>
+    {% endfor %}
+  </div>
+</div>
+{% endmacro %}
+
+{% macro score_row(row, value, low_confidence_hint) %}
+<div>
+  <div class="flex justify-between items-center text-sm mb-1.5">
+    <span class="font-medium text-slate-600 flex items-center gap-2">
+      {{ row.label }}
+      {% if row.validated %}
+      <span class="text-[10px] font-semibold text-teal-600 bg-teal-50 rounded-full px-2 py-0.5">Validated</span>
+      {% else %}
+      <span class="field-tooltip-wrap relative inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400 bg-slate-100 rounded-full px-2 py-0.5">
+        <i class="fa-solid fa-triangle-exclamation text-[9px]"></i> Low confidence
+        <span class="field-tooltip absolute bottom-full left-0 mb-2 w-56 bg-ink text-white text-[11px] font-normal normal-case rounded-lg px-3 py-2 shadow-lg leading-snug z-10">{{ low_confidence_hint }}</span>
+      </span>
+      {% endif %}
+    </span>
+    <span class="font-mono-data font-semibold text-ink">{{ value }}</span>
+  </div>
+  <div class="h-2 rounded-full bg-slate-100 overflow-hidden">
+    <div class="js-score-bar h-full {% if row.validated %}bg-teal-500{% else %}bg-slate-300{% endif %} rounded-full" data-score="{{ value }}" style="width:0%;"></div>
+  </div>
+</div>
+{% endmacro %}
+
+{% macro risk_row(row, flag) %}
+{% if flag == 1 %}
+  {% set badge_class = 'bg-teal-100 text-teal-700' if row.high_is_good else 'bg-coral-100 text-coral-600' %}
+  {% set badge_label = row.high_label %}
+{% else %}
+  {% set badge_class = 'bg-amber-100 text-amber-600' if row.high_is_good else 'bg-teal-100 text-teal-700' %}
+  {% set badge_label = row.low_label %}
+{% endif %}
+<div class="flex items-center justify-between rounded-xl border border-slate-200 px-4 py-3">
+  <span class="text-sm font-medium text-slate-600">{{ row.label }}</span>
+  <span class="text-xs font-bold px-3 py-1 rounded-full {{ badge_class }}">
+    {{ badge_label }}
+  </span>
+</div>
+{% endmacro %}
