@@ -1,3 +1,4 @@
+import logging
 import os
 from flask import Flask, render_template, request
 import pandas as pd
@@ -8,6 +9,21 @@ from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 
 app = Flask(__name__)
+
+# The only endpoint accepts a small fixed set of numeric form fields, so cap the
+# request body well below that to reject oversized uploads outright.
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024
+
+logger = logging.getLogger(__name__)
+
+
+@app.after_request
+def set_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    return response
+
 
 # ==========================================
 # DATA LOADING & MODEL TRAINING PIPELINE
@@ -217,8 +233,14 @@ def predict():
 
         return render_template('index.html', prediction_text=results)
 
-    except Exception as e:
-        return render_template('index.html', error_text=f"Error occurred: {str(e)}")
+    except Exception:
+        # Log the details server-side; never echo exception text back to the
+        # client, since it can leak file paths, column names and stack context.
+        logger.exception('Prediction failed')
+        return render_template(
+            'index.html',
+            error_text='Could not generate a prediction. Please check your inputs and try again.',
+        )
 
 
 if __name__ == '__main__':
