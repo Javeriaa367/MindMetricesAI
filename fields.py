@@ -6,6 +6,20 @@ field's bounds, label, default and rendering only ever have to be declared
 once.
 """
 
+import logging
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+class InvalidInputError(ValueError):
+    """Raised when a submitted form field is missing or not usable.
+
+    The message is safe to show to the user; it never contains internals.
+    """
+
+
 # ==========================================
 # INPUT VALIDATION
 # ==========================================
@@ -33,11 +47,29 @@ VALID_CHOICES = {
 }
 
 
+def get_required_float(form, field_name):
+    """Parse a form field as float, raising InvalidInputError if unusable."""
+    if field_name not in form:
+        raise InvalidInputError(f'Missing required field: {field_name}.')
+    raw = form[field_name].strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise InvalidInputError(f'{field_name} must be a number (got {raw!r}).') from exc
+    if not np.isfinite(value):
+        raise InvalidInputError(f'{field_name} must be a finite number (got {raw!r}).')
+    return value
+
+
 def get_clamped_float(form, field_name):
     """Parse a form field as float and clamp it to FIELD_BOUNDS[field_name]."""
-    value = float(form[field_name])
+    value = get_required_float(form, field_name)
     lo, hi = FIELD_BOUNDS[field_name]
-    return max(lo, min(hi, value))
+    clamped = max(lo, min(hi, value))
+    if clamped != value:
+        logger.info('Clamped %s from %s to %s (allowed range %s-%s).',
+                    field_name, value, clamped, lo, hi)
+    return clamped
 
 
 def get_valid_choice(form, field_name):
@@ -46,10 +78,13 @@ def get_valid_choice(form, field_name):
     Falls back to the smallest valid option if an unexpected value is sent
     (e.g. a hand-crafted POST request outside the UI's fixed option set).
     """
-    value = int(float(form[field_name]))
+    value = int(get_required_float(form, field_name))
     allowed = VALID_CHOICES[field_name]
     if value not in allowed:
-        return min(allowed)
+        fallback = min(allowed)
+        logger.info('Unexpected value %s for %s; falling back to %s (allowed: %s).',
+                    value, field_name, fallback, sorted(allowed))
+        return fallback
     return value
 
 
